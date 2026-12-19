@@ -223,16 +223,19 @@ const saveSession = (data: Saved) => {
 
 /* ----------------------------------- API ----------------------------------- */
 
-// The address of your backend comes from the .env file:
-//   VITE_API_URL=https://kuda-backend.onrender.com
-// Vite only exposes variables that start with VITE_. Restart the dev server
-// after changing .env, and on Vercel add the same variable in the project's
-// Environment Variables and redeploy. If it is missing, the address below is used.
-const API_URL = String(
-  import.meta.env.VITE_API_URL || "https://kuda-backend.onrender.com",
-)
-  .trim()
-  .replace(/\/+$/, ""); // a slash at the end is removed, so there is never "//"
+// WHERE THE REQUESTS GO
+// On the live site (Vercel) the browser calls its OWN address, for example
+// "/api/auth/register", and vercel.json forwards the call to the Render backend.
+// The browser never talks to Render directly, so the CORS block that made the
+// "register" request fail cannot happen.
+// While developing (npm run dev) the backend is called directly. Set
+// VITE_API_URL in .env to point at another backend. It is ignored on Vercel.
+const BACKEND_URL = "https://kuda-backend-icfy.onrender.com";
+const API_URL = import.meta.env.PROD
+  ? ""
+  : String(import.meta.env.VITE_API_URL || BACKEND_URL)
+      .trim()
+      .replace(/\/+$/, ""); // a slash at the end is removed, so there is never "//"
 
 // The three endpoints used by this page (all POST, all JSON)
 const REGISTER_PATH = "/api/auth/register"; // 1. creates the account, sends the OTP
@@ -242,9 +245,6 @@ const VERIFY_EMAIL_PATH = "/api/auth/verify-email"; // 3. checks the OTP
 // A sleeping server (Render's free plan) can take a while to answer the first
 // request, so a request is only given up after this long
 const REQUEST_TIMEOUT_MS = 60_000;
-
-// After this long, a "the server is waking up" note appears under the button
-const SLOW_NOTE_MS = 6_000;
 
 // A password has to be at least this long before Continue works. The backend
 // can have stricter rules (capital letter, number...): its message is shown if
@@ -1430,8 +1430,6 @@ const SignUp = () => {
   const [submitError, setSubmitError] = useState("");
   // true when the email is already registered (the backend answered 409)
   const [alreadyRegistered, setAlreadyRegistered] = useState(false);
-  // true when the backend is slow to answer (a sleeping server)
-  const [slow, setSlow] = useState(false);
 
   // Always holds the latest state, so it can be saved the moment the page is
   // refreshed or closed (before React's effects get a chance to run).
@@ -1546,12 +1544,10 @@ const SignUp = () => {
   };
 
   // Runs a request that the "Continue" area is waiting for: the button shows
-  // its busy text, and a note appears if the server is slow to wake up
+  // its busy text while it waits
   const runWithBusy = async (task: () => Promise<void>) => {
     setSubmitting(true);
     clearSubmitError();
-    setSlow(false);
-    const slowTimer = setTimeout(() => setSlow(true), SLOW_NOTE_MS);
     try {
       await task();
     } catch (err) {
@@ -1559,8 +1555,6 @@ const SignUp = () => {
       // 409: this email already has an account (maybe one that was never verified)
       setAlreadyRegistered(err instanceof ApiError && err.status === 409);
     } finally {
-      clearTimeout(slowTimer);
-      setSlow(false);
       setSubmitting(false);
     }
   };
@@ -1955,22 +1949,12 @@ const SignUp = () => {
                   disabled={!isValid || submitting}
                   className="flex h-13.5 w-full items-center justify-center gap-2 rounded-xl bg-[#522A68] text-[15px] font-semibold text-white enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 min-[900px]:h-[52px] min-[900px]:text-[14px]"
                 >
-                  {submitting ? "Please wait…" : "Continue"}
+                  {submitting ? "Creating your account…" : "Continue"}
                   <GoArrowRight
                     aria-hidden="true"
                     className="hidden min-[900px]:block"
                   />
                 </button>
-
-                {/* Only shows if the server is slow to answer (a sleeping server) */}
-                {slow && (
-                  <p
-                    role="status"
-                    className="mt-3 text-center text-[12px] text-[#756C7E]"
-                  >
-                    The server is waking up. This can take up to a minute.
-                  </p>
-                )}
               </div>
             </form>
           )}

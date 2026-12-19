@@ -1,4 +1,10 @@
-import { useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import { HiPlusSm } from "react-icons/hi";
@@ -92,16 +98,52 @@ const readScreen = (state: { homeScreen?: string } | null): Screen =>
 // prototype restarting). "Confirm top-up" sets it.
 let walletUsdc = 1250;
 
-// How much one top-up adds (₦150,000 at ₦1,500 / USDC)
-const TOPUP_USDC = 100;
+// The exchange rate (illustrative: the screen says "Not a live exchange rate")
 const NGN_PER_USDC = 1500;
 
+// Figma variable: the Kuda NGN balance a top-up is paid from. Like walletUsdc
+// it lives outside the component and resets on a browser refresh. Sample
+// figure: replace it with the real balance from your backend.
+let walletNgn = 500_000;
+
+// The rules for the amount typed on the Add Money screen (in naira)
+const MIN_TOPUP_NGN = NGN_PER_USDC; // 1 USDC
+const MAX_TOPUP_NGN = 5_000_000;
+const MAX_TOPUP_DIGITS = 9; // the most digits the box takes
+
+// The quick amounts under the box (tap one to fill it in)
+const TOPUP_QUICK = [50_000, 100_000, 250_000];
+
+// What the box holds when the screen opens (digits only). Empty = nothing
+// typed yet. Put "150000" here to open with ₦150,000 filled in, like the design.
+const START_TOPUP = "";
+
+// How long "Processing…" shows after Confirm, before the Money added screen
+// (milliseconds)
+const TOPUP_PROCESS_MS = 1600;
+
 const fmtNumber = (n: number) => n.toLocaleString("en-US");
+const ngnText = (n: number) => `₦${fmtNumber(n)}`;
 const fmtMoney = (n: number) =>
   n.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
+
+// How much USDC a naira amount buys, rounded down to the cent
+const usdcFor = (ngn: number) => Math.floor((ngn / NGN_PER_USDC) * 100) / 100;
+
+// A finished top-up, shown on the Money added screen. Until one is made (for
+// example after a refresh on that screen) the sample from the design shows.
+type TopUp = { ngn: number; usdc: number; ref: string };
+const SAMPLE_TOPUP: TopUp = { ngn: 150_000, usdc: 100, ref: "KD-000184" };
+let lastTopUp: TopUp = SAMPLE_TOPUP;
+let topUpCount = 0;
+// KD-000185, KD-000186 ... for each top-up made on this page
+const nextReference = () => {
+  topUpCount += 1;
+  return `KD-${String(184 + topUpCount).padStart(6, "0")}`;
+};
 
 // The two coins in the wallet. `id` tells the rows apart: the USD Coin row is
 // the one that opens the USDC screen.
@@ -132,20 +174,53 @@ const QUOTE = [
 ];
 
 // The rows of the "Top-up details" card on the Money added screen
-const TOPUP_DETAILS = [
-  { label: "You paid", value: "₦150,000.00" },
-  { label: "You received", value: "100.00 USDC" },
+const getTopUpDetails = (t: TopUp) => [
+  { label: "You paid", value: `₦${fmtMoney(t.ngn)}` },
+  { label: "You received", value: `${fmtMoney(t.usdc)} USDC` },
   { label: "Status", value: "Completed" },
-  { label: "Reference", value: "KD-000184" },
+  { label: "Reference", value: t.ref },
 ];
 
-// The person you are sending to on the Send screen
-const SEND_RECIPIENT = {
-  name: "Tobi Adeyemi",
-  firstName: "Tobi",
-  address: "0×7a2D…9b4F",
-  network: "Base",
+/* --------------------------------- Send flow -------------------------------- */
+
+// The network every transfer goes over
+const NETWORK = "Base";
+
+// Someone you can send to: either one of the saved recipients below, or a
+// wallet address that was typed or pasted
+type Recipient = {
+  id: string;
+  name: string; // shown as "To ..." on the next screens
+  firstName: string; // shown on the Continue button
+  address: string; // the full wallet address
+  saved: boolean;
 };
+
+// The saved recipients. Sample data: replace with the real ones from your
+// backend. Add more objects here and they appear as extra rows on the Send to
+// screen (the address has to be a full address: 0x and 40 letters or numbers).
+const SAVED_RECIPIENTS: Recipient[] = [
+  {
+    id: "tobi",
+    name: "Tobi Adeyemi",
+    firstName: "Tobi",
+    address: "0x7a2D94A0c10C9Bf8E24552bA6670D3e6F1209b4F",
+    saved: true,
+  },
+];
+
+// A wallet address on Base: 0x followed by 40 letters (a-f) or numbers
+const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
+
+const ADDRESS_ERROR =
+  "Enter a valid Base wallet address: 0x followed by 40 letters or numbers (42 characters in all).";
+
+// "0x7a2D94A0c10C9Bf8E24552bA6670D3e6F1209b4F" -> "0×7a2D…9b4F" (the × is from
+// your design. It is only for showing: the full address is what gets used.)
+const shortAddress = (address: string) =>
+  address.length > 12
+    ? `0×${address.slice(2, 6)}…${address.slice(-4)}`
+    : address;
 
 // The three steps listed in the "Your transfer" card on the desktop Send screen
 const SEND_STEPS = [
@@ -155,9 +230,9 @@ const SEND_STEPS = [
 ];
 
 // The rows of the "Transfer summary" card (used by the next screen)
-const SEND_SUMMARY = [
-  { label: "Recipient", value: SEND_RECIPIENT.name },
-  { label: "Network", value: SEND_RECIPIENT.network },
+const getSendSummary = (recipientName: string) => [
+  { label: "Recipient", value: recipientName },
+  { label: "Network", value: NETWORK },
   { label: "Network fee estimate", value: "0.02 USDC" },
 ];
 
@@ -176,6 +251,10 @@ const leftCardCls = `${cardCls} w-full max-w-[648px]`;
 const rightColCls =
   "flex w-full max-w-[648px] flex-col gap-5 min-[1400px]:max-w-none";
 
+// The look of a main button that can't be used yet
+const disabledBtnCls =
+  "disabled:cursor-not-allowed disabled:bg-[#E4DCEB] disabled:text-[#8F849A]";
+
 // How long the wireframe stays on screen (milliseconds)
 const WIREFRAME_MS = 1200;
 
@@ -192,6 +271,82 @@ const Bar = ({ className = "" }: { className?: string }) => (
 const Box = ({ className = "" }: { className?: string }) => (
   <div className={`rounded-2xl bg-[#F0F0F0] ${className}`} />
 );
+
+/* ------------------------------- Naira input ------------------------------ */
+
+// The amount box on the Add Money screen. It holds digits only ("150000") and
+// shows them with commas as you type ("150,000"). The cursor stays where you
+// were typing, even when a comma is added or removed in front of it.
+const NairaInput = ({
+  id,
+  digits,
+  onChange,
+  readOnly,
+  invalid,
+  describedBy,
+  className,
+}: {
+  id: string;
+  digits: string;
+  onChange: (digits: string) => void;
+  readOnly?: boolean;
+  invalid?: boolean;
+  describedBy?: string;
+  className: string;
+}) => {
+  const ref = useRef<HTMLInputElement>(null);
+  const caret = useRef<number | null>(null); // digits in front of the cursor
+  const shown = digits === "" ? "" : fmtNumber(Number(digits));
+
+  // After the commas are redrawn, puts the cursor back after the same digit
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || caret.current === null || document.activeElement !== el) return;
+    let pos = 0;
+    if (caret.current > 0) {
+      let seen = 0;
+      pos = shown.length;
+      for (let i = 0; i < shown.length; i++) {
+        if (/\d/.test(shown[i])) seen++;
+        if (seen === caret.current) {
+          pos = i + 1;
+          break;
+        }
+      }
+    }
+    el.setSelectionRange(pos, pos);
+    caret.current = null;
+  });
+
+  return (
+    <input
+      ref={ref}
+      id={id}
+      type="text"
+      inputMode="numeric"
+      autoComplete="off"
+      placeholder="0"
+      value={shown}
+      readOnly={readOnly}
+      aria-invalid={invalid || undefined}
+      aria-describedby={describedBy}
+      onChange={(e) => {
+        const raw = e.target.value;
+        const before = raw
+          .slice(0, e.target.selectionStart ?? raw.length)
+          .replace(/\D/g, "")
+          .replace(/^0+/, "");
+        const next = raw
+          .replace(/\D/g, "")
+          .replace(/^0+/, "")
+          .slice(0, MAX_TOPUP_DIGITS);
+        caret.current = Math.min(before.length, next.length);
+        onChange(next);
+      }}
+      className={`min-w-0 flex-1 bg-transparent p-0 outline-none placeholder:text-[#B8AFC2] ${className}`}
+    />
+  );
+};
 
 // Loading placeholder for the Home, Add Money, Money added, Send to and Send
 // amount screens. It uses the same sizes and spacing as the real screens, so
@@ -378,7 +533,7 @@ const HomeWireframe = ({ screen }: { screen: Screen }) => (
           </div>
 
           <div className="mt-8 flex flex-col gap-6">
-            <Box className="h-28 w-full" />
+            <Box className="h-[181.5px] w-full" />
             <Box className="h-28 w-full" />
           </div>
 
@@ -400,7 +555,7 @@ const HomeWireframe = ({ screen }: { screen: Screen }) => (
           </div>
 
           <div className={`mt-[26px] ${twoColGrid}`}>
-            <Box className="h-[443px] w-full max-w-[648px]" />
+            <Box className="h-[514px] w-full max-w-[648px]" />
 
             <div className={rightColCls}>
               <Box className="h-[244px] w-full" />
@@ -480,6 +635,118 @@ const HomeWireframe = ({ screen }: { screen: Screen }) => (
   </div>
 );
 
+/* ------------------------------ Address field ------------------------------ */
+
+// The wallet address box on the Send to screen (the card around it is drawn by
+// the screen). The person types it or pastes it. It grows taller when the
+// address wraps onto a second line, so the whole address can always be read.
+// "Paste" fills it from the clipboard, and turns into "Clear" once it has text.
+const AddressField = ({
+  id,
+  size,
+  value,
+  onChange,
+  onBlur,
+  onEnter,
+  describedBy,
+  invalid,
+}: {
+  id: string;
+  size: "mobile" | "desktop";
+  value: string;
+  onChange: (value: string) => void;
+  onBlur: () => void;
+  onEnter: () => void;
+  describedBy?: string;
+  invalid: boolean;
+}) => {
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  // Makes the box exactly as tall as its text. A box that is hidden (the other
+  // screen size) reports a height of 0, so it is left alone until it shows.
+  const fit = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    fit();
+  }, [value, fit]);
+
+  // Switching between the phone and desktop layouts changes the width
+  useEffect(() => {
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [fit]);
+
+  const paste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) onChange(text);
+    } catch {
+      // The browser blocked the clipboard: the person can still paste into
+      // the box with Ctrl+V or by long-pressing it
+      ref.current?.focus();
+    }
+  };
+
+  const clear = () => {
+    onChange("");
+    ref.current?.focus();
+  };
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <label
+          htmlFor={id}
+          className="text-[12px] font-normal text-[#756C7E] min-[900px]:text-[13px]"
+        >
+          Wallet address · {NETWORK}
+        </label>
+
+        <button
+          type="button"
+          onClick={value ? clear : paste}
+          className="cursor-pointer text-[12px] font-semibold text-[#522A68] min-[900px]:text-[13px]"
+        >
+          {value ? "Clear" : "Paste"}
+        </button>
+      </div>
+
+      <textarea
+        ref={ref}
+        id={id}
+        rows={1}
+        value={value}
+        placeholder="Paste or type an address"
+        autoComplete="off"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+        aria-invalid={invalid || undefined}
+        aria-describedby={describedBy}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onBlur}
+        onKeyDown={(e) => {
+          // An address is one line: Enter carries on instead of adding a line
+          if (e.key === "Enter") {
+            e.preventDefault();
+            onEnter();
+          }
+        }}
+        className={`block w-full resize-none overflow-hidden bg-transparent break-all text-[#522A68] outline-none placeholder:font-normal placeholder:text-[#756C7E]/60 ${
+          size === "mobile"
+            ? "mt-2 text-[18px] leading-6 font-semibold placeholder:text-[14px]"
+            : "mt-3 text-[24px] leading-8 font-bold placeholder:text-[16px]"
+        }`}
+      />
+    </>
+  );
+};
+
 const Home = () => {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(!wireframeShown);
@@ -498,6 +765,84 @@ const Home = () => {
   const assets = getAssets(usdcBalance);
   const balanceUsd = `$${fmtMoney(usdcBalance)}`;
   const balanceNgn = `≈ ₦${fmtNumber(usdcBalance * NGN_PER_USDC)}`;
+
+  // The Add Money screen. The Kuda NGN balance the money is paid from (see
+  // walletNgn above):
+  const [ngnBalance, setNgnBalance] = useState(walletNgn);
+  // The amount typed in the box, digits only ("150000"). It is also kept in the
+  // browser's history, so a refresh on the Add Money screen keeps it.
+  const [topUpDigits, setTopUpDigits] = useState<string>(() => {
+    const saved = window.history.state?.topUpDigits;
+    return typeof saved === "string" && /^\d{0,9}$/.test(saved)
+      ? saved
+      : START_TOPUP;
+  });
+  // true while "Processing…" shows after Confirm
+  const [topUpBusy, setTopUpBusy] = useState(false);
+  const topUpTimer = useRef<number | undefined>(undefined);
+  // The top-up the Money added screen shows
+  const [topUp, setTopUp] = useState<TopUp>(lastTopUp);
+
+  // What the typed amount comes to
+  const topUpNgn = topUpDigits === "" ? 0 : Number(topUpDigits);
+  const topUpUsdc = usdcFor(topUpNgn);
+  // A short reason the amount can't be used, or null if it is fine
+  const topUpError =
+    topUpNgn === 0
+      ? null
+      : topUpNgn < MIN_TOPUP_NGN
+        ? `Minimum is ${ngnText(MIN_TOPUP_NGN)}`
+        : topUpNgn > MAX_TOPUP_NGN
+          ? `Maximum is ${ngnText(MAX_TOPUP_NGN)}`
+          : topUpNgn > ngnBalance
+            ? "More than your NGN balance"
+            : null;
+  const topUpReady = topUpNgn > 0 && !topUpError && !topUpBusy;
+  const topUpLabel = topUpBusy
+    ? "Processing…"
+    : topUpNgn === 0
+      ? "Enter an amount"
+      : topUpError
+        ? "Enter a valid amount"
+        : `Confirm ${ngnText(topUpNgn)} top-up`;
+
+  // The wallet address in the Send to box (typed, pasted, or filled in by
+  // tapping a saved recipient). It is also kept in the browser's history, so a
+  // refresh on the Send screens keeps it.
+  const [sendAddress, setSendAddress] = useState<string>(() => {
+    const saved = window.history.state?.sendAddress;
+    return typeof saved === "string" ? saved : "";
+  });
+  // The red message only shows after the person has left the box
+  const [addressTouched, setAddressTouched] = useState(false);
+
+  // Works out who the transfer goes to. If the address is one of the saved
+  // recipients (tapped, or typed in full), that recipient is selected.
+  const addressValue = sendAddress.trim();
+  const addressValid = ADDRESS_RE.test(addressValue);
+  const savedMatch = SAVED_RECIPIENTS.find(
+    (r) => r.address.toLowerCase() === addressValue.toLowerCase(),
+  );
+  const recipient: Recipient | null = addressValid
+    ? (savedMatch ?? {
+        id: "custom",
+        name: shortAddress(addressValue),
+        firstName: shortAddress(addressValue),
+        address: addressValue,
+        saved: false,
+      })
+    : null;
+  // The later Send screens always show someone. Without a recipient (which
+  // only happens if the page was opened on them directly) they show the first
+  // saved one.
+  const sendTo = recipient ?? SAVED_RECIPIENTS[0];
+  const showAddressError =
+    addressValue !== "" &&
+    !addressValid &&
+    (addressTouched || addressValue.length >= 42);
+  const continueLabel = recipient
+    ? `Continue with ${recipient.firstName}`
+    : "Continue";
 
   // Moves forward to another screen of this page. The current URL is passed
   // so the route doesn't change, and the router's own state is kept.
@@ -519,10 +864,35 @@ const Home = () => {
     });
   };
 
-  const openAddMoney = () => openScreen("addMoney");
+  // The Add Money screen always opens with a fresh amount box
+  const openAddMoney = () => {
+    setTopUpDigits(START_TOPUP);
+    setTopUpBusy(false);
+    openScreen("addMoney");
+  };
 
-  // The Send button (mobile quick action and desktop "Move your money")
-  const openSend = () => openScreen("send");
+  // Typing in the amount box (or tapping a quick amount or Max). The amount is
+  // written into the current history entry, so a refresh keeps it.
+  const changeTopUp = (digits: string) => {
+    setTopUpDigits(digits);
+    try {
+      window.history.replaceState(
+        { ...(window.history.state ?? {}), topUpDigits: digits },
+        "",
+        window.location.href,
+      );
+    } catch {
+      // history is blocked: the amount still works, it just won't survive a refresh
+    }
+  };
+
+  // The Send button (mobile quick action and desktop "Move your money"). The
+  // address box always starts empty.
+  const openSend = () => {
+    setSendAddress("");
+    setAddressTouched(false);
+    openScreen("send");
+  };
 
   // The Receive button (mobile quick action and desktop "Move your money")
   const openReceive = () => openScreen("receive");
@@ -544,13 +914,31 @@ const Home = () => {
     else if (id === "eth") openSwap();
   };
 
-  // The Confirm top-up button. Figma: "Set variable", then on to the Money
-  // added screen. The balance goes up by the amount that was added.
+  // The Confirm top-up button. It shows "Processing…" for a moment. Then
+  // (Figma: "Set variable") the NGN balance goes down by what was paid, the
+  // USDC balance goes up by what was bought, and the Money added screen opens.
   const confirmTopUp = () => {
-    walletUsdc += TOPUP_USDC;
-    setUsdcBalance(walletUsdc);
-    openScreen("topUp");
+    if (!topUpReady) return;
+    const ngn = topUpNgn;
+    const usdc = topUpUsdc;
+
+    setTopUpBusy(true);
+    topUpTimer.current = window.setTimeout(() => {
+      walletNgn -= ngn;
+      walletUsdc = Math.round((walletUsdc + usdc) * 100) / 100;
+      lastTopUp = { ngn, usdc, ref: nextReference() };
+
+      setNgnBalance(walletNgn);
+      setUsdcBalance(walletUsdc);
+      setTopUp(lastTopUp);
+      setTopUpBusy(false);
+      changeTopUp(""); // the box is empty if you come back to Add Money
+      openScreen("topUp");
+    }, TOPUP_PROCESS_MS);
   };
+
+  // Stops a top-up that is still processing if the page is closed
+  useEffect(() => () => window.clearTimeout(topUpTimer.current), []);
 
   // Back one step (browser history), or straight to Home if the page was
   // refreshed onto a screen
@@ -574,8 +962,39 @@ const Home = () => {
   const backToSend = () => goBackOne("send");
   const backToSendAmount = () => goBackOne("sendReview");
 
-  // "Continue with Tobi": on to the next screen of the Send flow
-  const continueSend = () => openScreen("sendReview");
+  // The address box: typing or pasting. Spaces and line breaks are removed (an
+  // address has none). The address is also written into the current history
+  // entry, so a refresh keeps it, and the next screens carry it along.
+  const changeAddress = (value: string) => {
+    const clean = value.replace(/\s/g, "");
+    setSendAddress(clean);
+    try {
+      window.history.replaceState(
+        { ...(window.history.state ?? {}), sendAddress: clean },
+        "",
+        window.location.href,
+      );
+    } catch {
+      // history is blocked: the address still works, it just won't survive a refresh
+    }
+  };
+
+  // Tapping a saved recipient fills the address box with their address.
+  // Tapping the selected one again clears it.
+  const selectSaved = (r: Recipient) => {
+    setAddressTouched(false);
+    changeAddress(savedMatch?.id === r.id ? "" : r.address);
+  };
+
+  // The Continue button (and Enter in the address box): on to the next screen
+  // of the Send flow, only when the address is valid
+  const continueSend = () => {
+    if (!recipient) {
+      setAddressTouched(true);
+      return;
+    }
+    openScreen("sendReview");
+  };
 
   // The Review transfer buttons: on to the Review transfer screen
   const openReview = () => openScreen("reviewTransfer");
@@ -590,12 +1009,26 @@ const Home = () => {
     }
   };
 
-  // Keeps the screen in step with the browser's and the phone's back button
+  // Keeps the screen (and the address) in step with the browser's and the
+  // phone's back button
   useEffect(() => {
     const onPopState = (e: PopStateEvent) => {
       const ms = pendingDissolveMs;
       pendingDissolveMs = undefined;
-      dissolve(() => setScreen(readScreen(e.state)), ms);
+      // Leaving the page with the browser's back cancels a top-up that is
+      // still processing
+      window.clearTimeout(topUpTimer.current);
+      setTopUpBusy(false);
+      dissolve(() => {
+        setScreen(readScreen(e.state));
+        setTopUpDigits(
+          typeof e.state?.topUpDigits === "string" ? e.state.topUpDigits : "",
+        );
+        setSendAddress(
+          typeof e.state?.sendAddress === "string" ? e.state.sendAddress : "",
+        );
+        setAddressTouched(false);
+      }, ms);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -689,11 +1122,13 @@ const Home = () => {
 
   /* ---------------------- Review transfer (own component) ---------------------- */
   // Lives in ReviewTransfer.tsx, but is still shown from this page and route.
+  // It shows the recipient that was chosen on the Send to screen.
   if (screen === "reviewTransfer") {
     return (
       <ReviewTransfer
-        recipientName={SEND_RECIPIENT.name}
-        network={SEND_RECIPIENT.network}
+        recipientName={sendTo.name}
+        network={NETWORK}
+        address={sendTo.address}
         amount="50.00"
         fee="0.02 USDC"
         onBack={backToSendAmount}
@@ -703,7 +1138,7 @@ const Home = () => {
   }
 
   /* ------------------------------ Send amount screen ------------------------- */
-  // The screen "Continue with Tobi" opens (screen name: "sendReview").
+  // The screen "Continue" opens (screen name: "sendReview").
   if (screen === "sendReview") {
     return (
       <>
@@ -730,8 +1165,8 @@ const Home = () => {
             <p className="text-[10px] leading-3 font-semibold text-[#756C7E]">
               TO
             </p>
-            <p className="mt-[9px] text-[15px] leading-[22px] font-semibold text-[#522A68]">
-              {SEND_RECIPIENT.name} · {SEND_RECIPIENT.network}
+            <p className="mt-[9px] text-[15px] leading-[22px] font-semibold break-all text-[#522A68]">
+              {sendTo.name} · {NETWORK}
             </p>
           </div>
 
@@ -808,8 +1243,8 @@ const Home = () => {
             <section className={leftCardCls}>
               <div className="rounded-2xl bg-[#F6F3F8] p-7 pb-[26px]">
                 <p className="text-[11px] leading-4 text-[#756C7E]">TO</p>
-                <p className="mt-1 text-[15px] leading-6 font-semibold text-[#522A68]">
-                  {SEND_RECIPIENT.name} · {SEND_RECIPIENT.network}
+                <p className="mt-1 text-[15px] leading-6 font-semibold break-all text-[#522A68]">
+                  {sendTo.name} · {NETWORK}
                 </p>
               </div>
 
@@ -858,7 +1293,7 @@ const Home = () => {
                 </h2>
 
                 <div className="mt-5 flex flex-col gap-[21px]">
-                  {SEND_SUMMARY.map((row) => (
+                  {getSendSummary(sendTo.name).map((row) => (
                     <div key={row.label} className="flex justify-between gap-4">
                       <p className="text-[13px] leading-[18px] text-[#756C7E]">
                         {row.label}
@@ -916,37 +1351,76 @@ const Home = () => {
             Use a wallet address or a saved recipient.
           </p>
 
-          {/* Wallet address */}
-          <div className="mt-[41px] flex min-h-21 flex-col gap-2 rounded-2xl bg-[#F6F3F8] px-4 py-3">
-            <h5 className="text-[12px] font-normal text-[#756C7E]">
-              Wallet address · {SEND_RECIPIENT.network}
-            </h5>
-            <p className="text-[18px] font-semibold break-all text-[#522A68]">
-              {SEND_RECIPIENT.address}
-            </p>
+          {/* Wallet address: type it or paste it */}
+          <div
+            className={`mt-[41px] flex min-h-21 flex-col rounded-2xl bg-[#F6F3F8] px-4 py-3 ${
+              showAddressError
+                ? "ring-2 ring-[#E5484D]"
+                : "focus-within:ring-2 focus-within:ring-[#522A68]/30"
+            }`}
+          >
+            <AddressField
+              id="send-address-mobile"
+              size="mobile"
+              value={sendAddress}
+              onChange={changeAddress}
+              onBlur={() => setAddressTouched(true)}
+              onEnter={continueSend}
+              invalid={showAddressError}
+              describedBy={
+                showAddressError ? "send-address-mobile-error" : undefined
+              }
+            />
           </div>
+
+          {showAddressError && (
+            <p
+              id="send-address-mobile-error"
+              role="alert"
+              className="mt-2 text-[12px] leading-4 font-medium text-[#E5484D]"
+            >
+              {ADDRESS_ERROR}
+            </p>
+          )}
 
           <h4 className="mt-11 text-[11px] font-semibold text-[#756C7E] uppercase">
             Saved recipients
           </h4>
 
-          {/* Saved recipient */}
-          <div className="mt-5.5 min-h-22 rounded-2xl bg-[#F6F3F8] px-4 pt-4 pb-5">
-            <div className="flex items-center gap-6">
-              <RxArrowTopRight
-                aria-hidden="true"
-                className="relative -top-[3px] size-6 shrink-0 text-[#522A68]"
-              />
+          {/* Saved recipients: tap one to fill in their address. The selected
+              one has a purple border. */}
+          <div className="mt-5.5 flex flex-col gap-3">
+            {SAVED_RECIPIENTS.map((r) => {
+              const selected = savedMatch?.id === r.id;
 
-              <div className="min-w-0">
-                <h4 className="truncate text-[16px] font-semibold text-[#21162D]">
-                  {SEND_RECIPIENT.name}
-                </h4>
-                <p className="mt-1.5 truncate text-[12px] font-normal text-[#756C7E]">
-                  {SEND_RECIPIENT.address} · {SEND_RECIPIENT.network}
-                </p>
-              </div>
-            </div>
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => selectSaved(r)}
+                  className={`block min-h-22 w-full cursor-pointer rounded-2xl bg-[#F6F3F8] px-4 pt-4 pb-5 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#522A68]/40 ${
+                    selected ? "ring-2 ring-[#522A68]" : ""
+                  }`}
+                >
+                  <span className="flex items-center gap-6">
+                    <RxArrowTopRight
+                      aria-hidden="true"
+                      className="relative -top-[3px] size-6 shrink-0 text-[#522A68]"
+                    />
+
+                    <span className="min-w-0">
+                      <span className="block truncate text-[16px] font-semibold text-[#21162D]">
+                        {r.name}
+                      </span>
+                      <span className="mt-1.5 block truncate text-[12px] font-normal text-[#756C7E]">
+                        {shortAddress(r.address)} · {NETWORK}
+                      </span>
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {/* Note. The line breaks match the design; on very small phones they
@@ -964,12 +1438,16 @@ const Home = () => {
             </p>
           </div>
 
+          {/* Faded and unclickable until the address is a valid one. The label
+              follows the choice: "Continue with Tobi" for a saved recipient,
+              the short address for a new one. */}
           <button
             type="button"
             onClick={continueSend}
-            className="mt-[82px] h-13.5 w-full cursor-pointer rounded-[14px] bg-[#522A68] text-[15px] font-semibold text-white"
+            disabled={!recipient}
+            className="mt-[82px] h-13.5 w-full rounded-[14px] bg-[#522A68] px-4 text-[15px] font-semibold text-white enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Continue with {SEND_RECIPIENT.firstName}
+            <span className="block truncate">{continueLabel}</span>
           </button>
         </div>
 
@@ -997,39 +1475,83 @@ const Home = () => {
                 Use a wallet address or a saved recipient.
               </p>
 
-              <div className="mt-5 flex h-32 flex-col rounded-2xl bg-[#F6F3F8] p-7">
-                <p className="text-[12px] text-[#756C7E]">
-                  Wallet address · {SEND_RECIPIENT.network}
-                </p>
-                <p className="mt-3 text-[36px] leading-none font-bold text-[#522A68]">
-                  {SEND_RECIPIENT.address}
-                </p>
+              {/* Wallet address: type it or paste it */}
+              <div
+                className={`mt-5 flex min-h-32 flex-col rounded-2xl bg-[#F6F3F8] p-7 ${
+                  showAddressError
+                    ? "ring-2 ring-[#E5484D]"
+                    : "focus-within:ring-2 focus-within:ring-[#522A68]/30"
+                }`}
+              >
+                <AddressField
+                  id="send-address-desktop"
+                  size="desktop"
+                  value={sendAddress}
+                  onChange={changeAddress}
+                  onBlur={() => setAddressTouched(true)}
+                  onEnter={continueSend}
+                  invalid={showAddressError}
+                  describedBy={
+                    showAddressError ? "send-address-desktop-error" : undefined
+                  }
+                />
               </div>
+
+              {showAddressError && (
+                <p
+                  id="send-address-desktop-error"
+                  role="alert"
+                  className="mt-2 text-[12px] leading-4 font-medium text-[#E5484D]"
+                >
+                  {ADDRESS_ERROR}
+                </p>
+              )}
 
               <h2 className="mt-5 text-[11px] font-semibold text-[#756C7E] uppercase">
                 Saved recipients
               </h2>
 
-              <div className="mt-5 rounded-2xl bg-[#F6F3F8] p-7">
-                <h3 className="flex items-center gap-2.5 text-[18px] font-semibold text-[#522A68]">
-                  <GoArrowUpRight
-                    aria-hidden="true"
-                    className="size-4 shrink-0"
-                  />
-                  {SEND_RECIPIENT.name}
-                </h3>
-                <p className="mt-1 text-[13px] text-[#756C7E]">
-                  {SEND_RECIPIENT.address} · {SEND_RECIPIENT.network}
-                </p>
+              {/* Saved recipients: click one to fill in their address. The
+                  selected one has a purple border. */}
+              <div className="mt-5 flex flex-col gap-3">
+                {SAVED_RECIPIENTS.map((r) => {
+                  const selected = savedMatch?.id === r.id;
+
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => selectSaved(r)}
+                      className={`block w-full cursor-pointer rounded-2xl bg-[#F6F3F8] p-7 text-left outline-none focus-visible:ring-2 focus-visible:ring-[#522A68]/40 ${
+                        selected ? "ring-2 ring-[#522A68]" : ""
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 text-[18px] font-semibold text-[#522A68]">
+                        <GoArrowUpRight
+                          aria-hidden="true"
+                          className="size-4 shrink-0"
+                        />
+                        {r.name}
+                      </span>
+                      <span className="mt-1 block text-[13px] text-[#756C7E]">
+                        {shortAddress(r.address)} · {NETWORK}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
 
+              {/* Faded and unclickable until the address is a valid one. The
+                  label follows the choice. */}
               <button
                 type="button"
                 onClick={continueSend}
-                className="mt-5 flex h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#522A68] text-[14px] font-semibold text-white"
+                disabled={!recipient}
+                className="mt-5 flex h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-[#522A68] px-4 text-[14px] font-semibold text-white enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Continue with {SEND_RECIPIENT.firstName}
-                <GoArrowRight aria-hidden="true" />
+                <span className="truncate">{continueLabel}</span>
+                <GoArrowRight aria-hidden="true" className="shrink-0" />
               </button>
             </section>
 
@@ -1108,8 +1630,8 @@ const Home = () => {
               Your dollars are here
             </h1>
 
-            <p className="mt-3 text-[34px] font-bold text-[#522A68] max-[321px]:text-[28px]">
-              +100.00 USDC
+            <p className="mt-3 text-[34px] font-bold break-words text-[#522A68] max-[321px]:text-[28px]">
+              +{fmtMoney(topUp.usdc)} USDC
             </p>
 
             <p className="mt-2 text-[14px] font-normal text-[#756C7E]">
@@ -1119,7 +1641,7 @@ const Home = () => {
 
           <div className="mt-10 w-full rounded-2xl bg-[#F6F3F8] p-6">
             <div className="flex flex-col gap-3">
-              {TOPUP_DETAILS.map((row) => (
+              {getTopUpDetails(topUp).map((row) => (
                 <div key={row.label} className="flex justify-between gap-4">
                   <p className="text-[13px] font-normal text-[#756C7E]">
                     {row.label}
@@ -1171,8 +1693,8 @@ const Home = () => {
                 Your dollars are here
               </h2>
 
-              <p className="mt-[31px] text-[40px] leading-none font-bold text-[#522A68]">
-                +100.00 USDC
+              <p className="mt-[31px] text-[40px] leading-none font-bold break-words text-[#522A68]">
+                +{fmtMoney(topUp.usdc)} USDC
               </p>
 
               <p className="mt-[29px] text-[14px] leading-5 text-[#756C7E]">
@@ -1197,7 +1719,7 @@ const Home = () => {
                 </h2>
 
                 <div className="mt-[18px] flex flex-col gap-[21px]">
-                  {TOPUP_DETAILS.map((row) => (
+                  {getTopUpDetails(topUp).map((row) => (
                     <div key={row.label} className="flex justify-between gap-4">
                       <p className="text-[13px] leading-[18px] text-[#756C7E]">
                         {row.label}
@@ -1237,6 +1759,65 @@ const Home = () => {
 
   /* ---------------------------- Add Money screen ---------------------------- */
   if (screen === "addMoney") {
+    // The box gets a purple ring while you type in it, and a red one when the
+    // amount can't be used
+    const payRing = topUpError
+      ? "ring-2 ring-[#E5484D]"
+      : "focus-within:ring-2 focus-within:ring-[#522A68]/30";
+
+    // What "You receive" shows. Empty until an amount is typed.
+    const receiveText = `${topUpNgn > 0 ? fmtMoney(topUpUsdc) : "0.00"} USDC`;
+    const receiveDim = topUpNgn > 0 ? "" : "opacity-50";
+
+    // The most the Max button can fill in
+    const maxTopUp = Math.min(ngnBalance, MAX_TOPUP_NGN);
+
+    // The quick amounts. They are shared by the mobile and desktop layouts.
+    const quickAmounts = TOPUP_QUICK.map((amount) => {
+      const selected = topUpNgn === amount;
+
+      return (
+        <button
+          key={amount}
+          type="button"
+          aria-pressed={selected}
+          disabled={topUpBusy}
+          onClick={() => changeTopUp(String(amount))}
+          className={`h-8 cursor-pointer rounded-full px-3 text-[12px] font-medium disabled:cursor-not-allowed disabled:opacity-60 ${
+            selected
+              ? "bg-[#522A68] text-white"
+              : "bg-white text-[#522A68] hover:bg-[#EFEAF3]"
+          }`}
+        >
+          {ngnText(amount)}
+        </button>
+      );
+    });
+
+    // The line under the box: your NGN balance (or what is wrong with the
+    // amount) and the Max button. Its row is only as tall as the text, so the
+    // button doesn't change the size of the card.
+    const balanceRow = (errorId: string) => (
+      <div className="flex h-4 items-center justify-between gap-3 text-[12px] leading-4 text-[#756C7E]">
+        {topUpError ? (
+          <p id={errorId} role="alert" className="font-medium text-[#E5484D]">
+            {topUpError}
+          </p>
+        ) : (
+          <p>Kuda NGN balance: {ngnText(ngnBalance)}</p>
+        )}
+
+        <button
+          type="button"
+          onClick={() => changeTopUp(String(maxTopUp))}
+          disabled={topUpBusy || maxTopUp <= 0}
+          className="h-6 shrink-0 cursor-pointer rounded-md bg-white px-2.5 text-[12px] leading-none font-semibold text-[#522A68] hover:bg-[#EFEAF3] disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Max
+        </button>
+      </div>
+    );
+
     return (
       <>
         {/* ------------------------ Mobile + tablet (below 900px) ------------------------ */}
@@ -1265,14 +1846,38 @@ const Home = () => {
           </h2>
 
           <div className="mt-8 flex flex-col gap-6">
-            <div className="min-h-28 w-full rounded-2xl bg-[#F6F3F8] px-6 py-5">
-              <h4 className="text-[13px] font-normal text-[#756C7E]">
+            {/* You pay: type the amount */}
+            <div
+              className={`min-h-28 w-full rounded-2xl bg-[#F6F3F8] px-6 py-5 ${payRing}`}
+            >
+              <label
+                htmlFor="topup-amount-mobile"
+                className="block text-[13px] font-normal text-[#756C7E]"
+              >
                 You pay
-              </h4>
+              </label>
 
-              <p className="mt-1.5 text-[32px] font-semibold text-[#21162D] max-[321px]:text-[26px]">
-                ₦150,000
-              </p>
+              <div className="mt-1.5 flex items-center text-[32px] font-semibold text-[#21162D] max-[321px]:text-[26px]">
+                <span
+                  aria-hidden="true"
+                  className={topUpNgn > 0 ? "" : "text-[#B8AFC2]"}
+                >
+                  ₦
+                </span>
+                <NairaInput
+                  id="topup-amount-mobile"
+                  digits={topUpDigits}
+                  onChange={changeTopUp}
+                  readOnly={topUpBusy}
+                  invalid={!!topUpError}
+                  describedBy={topUpError ? "topup-error-mobile" : undefined}
+                  className="h-12 text-[32px] font-semibold text-[#21162D] max-[321px]:text-[26px]"
+                />
+              </div>
+
+              <div className="mt-1">{balanceRow("topup-error-mobile")}</div>
+
+              <div className="mt-4 grid grid-cols-3 gap-2">{quickAmounts}</div>
             </div>
 
             <div className="min-h-28 w-full rounded-2xl bg-[#F6F3F8] px-6 py-5">
@@ -1280,8 +1885,11 @@ const Home = () => {
                 You receive · Base network
               </h4>
 
-              <p className="mt-1.5 text-[32px] font-semibold text-[#21162D] max-[321px]:text-[26px]">
-                100.00 USDC
+              <p
+                aria-live="polite"
+                className={`mt-1.5 text-[32px] font-semibold break-words text-[#21162D] max-[321px]:text-[26px] ${receiveDim}`}
+              >
+                {receiveText}
               </p>
             </div>
           </div>
@@ -1312,9 +1920,13 @@ const Home = () => {
           <button
             type="button"
             onClick={confirmTopUp}
-            className="mt-20 h-13.5 w-full cursor-pointer rounded-[14px] bg-[#522A68] text-[15px] font-semibold text-white"
+            disabled={!topUpReady}
+            aria-busy={topUpBusy}
+            className={`mt-20 h-13.5 w-full cursor-pointer rounded-[14px] bg-[#522A68] text-[15px] font-semibold text-white ${disabledBtnCls} ${
+              topUpBusy ? "disabled:cursor-wait" : ""
+            }`}
           >
-            Confirm ₦150,000 top-up
+            {topUpLabel}
           </button>
         </div>
 
@@ -1342,29 +1954,63 @@ const Home = () => {
                 TOP UP WITH NGN
               </p>
 
-              <div className="mt-5 flex h-32 flex-col rounded-2xl bg-[#F6F3F8] p-7">
-                <p className="text-[13px] text-[#756C7E]">You pay</p>
-                <p className="mt-3 text-[36px] leading-none font-bold text-[#522A68]">
-                  ₦150,000
-                </p>
+              {/* You pay: type the amount */}
+              <div
+                className={`mt-5 flex flex-col rounded-2xl bg-[#F6F3F8] p-7 ${payRing}`}
+              >
+                <label
+                  htmlFor="topup-amount-desktop"
+                  className="block text-[13px] text-[#756C7E]"
+                >
+                  You pay
+                </label>
+
+                <div className="mt-3 flex items-center text-[36px] leading-none font-bold text-[#522A68]">
+                  <span
+                    aria-hidden="true"
+                    className={topUpNgn > 0 ? "" : "text-[#B8AFC2]"}
+                  >
+                    ₦
+                  </span>
+                  <NairaInput
+                    id="topup-amount-desktop"
+                    digits={topUpDigits}
+                    onChange={changeTopUp}
+                    readOnly={topUpBusy}
+                    invalid={!!topUpError}
+                    describedBy={topUpError ? "topup-error-desktop" : undefined}
+                    className="h-9 text-[36px] leading-none font-bold text-[#522A68]"
+                  />
+                </div>
+
+                <div className="mt-3">{balanceRow("topup-error-desktop")}</div>
+
+                <div className="mt-4 flex flex-wrap gap-2">{quickAmounts}</div>
               </div>
 
               <div className="mt-5 flex h-32 flex-col rounded-2xl bg-[#F6F3F8] p-7">
                 <p className="text-[13px] text-[#756C7E]">
                   You receive · Base network
                 </p>
-                <p className="mt-3 text-[36px] leading-none font-bold text-[#522A68]">
-                  100.00 USDC
+                <p
+                  aria-live="polite"
+                  className={`mt-3 truncate text-[36px] leading-none font-bold text-[#522A68] ${receiveDim}`}
+                >
+                  {receiveText}
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={confirmTopUp}
-                className="mt-5 flex h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#522A68] text-[14px] font-semibold text-white"
+                disabled={!topUpReady}
+                aria-busy={topUpBusy}
+                className={`mt-5 flex h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#522A68] text-[14px] font-semibold text-white ${disabledBtnCls} ${
+                  topUpBusy ? "disabled:cursor-wait" : ""
+                }`}
               >
-                Confirm ₦150,000 top-up
-                <GoArrowRight aria-hidden="true" />
+                {topUpLabel}
+                {topUpReady && <GoArrowRight aria-hidden="true" />}
               </button>
             </section>
 
