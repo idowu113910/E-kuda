@@ -303,6 +303,26 @@ const pickMessage = (value: unknown): string => {
   return "";
 };
 
+// Collects every message in a list of errors, with the field name in front when
+// the backend names one (for example "password: must contain a number")
+const listMessages = (value: unknown): string[] => {
+  if (typeof value === "string") return value ? [value] : [];
+  if (Array.isArray(value)) return value.flatMap(listMessages);
+  if (value && typeof value === "object") {
+    const o = value as Record<string, unknown>;
+    const text = pickMessage(o.message ?? o.msg);
+    const field = [o.field, o.path, o.param].find(
+      (f): f is string => typeof f === "string" && f !== "",
+    );
+    if (text) return [field ? `${field}: ${text}` : text];
+    // { password: "too short", email: ["invalid"] } style
+    return Object.entries(o).flatMap(([k, v]) =>
+      listMessages(v).map((m) => (m.includes(": ") ? m : `${k}: ${m}`)),
+    );
+  }
+  return [];
+};
+
 const readError = (data: unknown): string => {
   if (!data || typeof data !== "object") return "";
   const d = data as {
@@ -311,12 +331,16 @@ const readError = (data: unknown): string => {
     error?: unknown;
     details?: unknown;
   };
-  return (
-    pickMessage(d.message) ||
-    pickMessage(d.errors) ||
-    pickMessage(d.error) ||
-    pickMessage(d.details)
-  );
+  const main = pickMessage(d.message);
+  // A generic message like "Validation failed" comes with the real reasons in
+  // errors / details. Show both, so the person knows what to fix.
+  const detail = [d.errors, d.details, d.error]
+    .flatMap(listMessages)
+    .filter((m) => m !== main)
+    .slice(0, 3)
+    .join(" ");
+  if (main && detail) return `${main}: ${detail}`;
+  return main || detail;
 };
 
 // What to say when the backend said no but gave no message of its own
@@ -380,6 +404,8 @@ const postJson = async (path: string, body: unknown): Promise<unknown> => {
       (data as { success?: unknown }).success === false);
 
   if (saidNo) {
+    // Open the browser console (F12) to see exactly what the backend said
+    console.warn(`${path} answered ${res.status}:`, data);
     throw new ApiError(
       readError(data) || fallbackMessage(res.status),
       res.status,
