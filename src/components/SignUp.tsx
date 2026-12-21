@@ -223,15 +223,10 @@ const saveSession = (data: Saved) => {
 
 /* ----------------------------------- API ----------------------------------- */
 
-// Live site: an EMPTY address on purpose. Requests go to the same address as
-// the site (https://e-kuda.vercel.app/api/...) and vercel.json forwards them to
-// Render. The browser never talks to Render directly, so there is no CORS
-// problem. Local: the address in .env (VITE_API_URL).
-const API_URL = import.meta.env.PROD
-  ? ""
-  : String(import.meta.env.VITE_API_URL ?? "")
-      .trim()
-      .replace(/\/+$/, "");
+// An EMPTY address on purpose, both locally and on the live site. Requests go to
+// the same address as the site (/api/...). vercel.json (live) and the proxy in
+// vite.config.ts (local) forward them to Render, so there is no CORS problem.
+const API_URL = "";
 
 // The three endpoints used by this page (all POST, all JSON)
 const REGISTER_PATH = "/api/auth/register"; // 1. creates the account, sends the OTP
@@ -354,14 +349,6 @@ const errorText = (err: unknown) =>
 // Sends JSON to the backend. It throws an ApiError (or Error) whose message is
 // safe to show to the person: the backend's own message when there is one.
 const postJson = async (path: string, body: unknown): Promise<unknown> => {
-  // An empty API_URL is correct on the live site (see above). It is only a
-  // mistake locally, where the address has to come from .env.
-  if (!import.meta.env.PROD && !API_URL) {
-    throw new Error(
-      "VITE_API_URL is not set. Add it to your .env file and restart the dev server.",
-    );
-  }
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -376,7 +363,9 @@ const postJson = async (path: string, body: unknown): Promise<unknown> => {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    // Shows the real reason in the browser console (F12)
+    console.error(`${path} request failed:`, err);
     throw new Error(
       controller.signal.aborted
         ? "The server took too long to respond. Please try again."
