@@ -247,11 +247,6 @@ const REQUEST_TIMEOUT_MS = 60_000;
 // it says no.
 const PASSWORD_MIN_LENGTH = 8;
 
-// The register docs list fullName, email, password and country. Turn this on
-// only if your backend also accepts a "phone" field, otherwise it may refuse
-// the request.
-const SEND_PHONE = false;
-
 // What the verify-email endpoint calls the six digits. Change it here if your
 // backend uses another name (for example "code").
 const OTP_FIELD = "otp";
@@ -262,17 +257,14 @@ const apiEmail = (email: string) => email.trim().toLowerCase();
 
 // What gets sent to the backend. If your backend names a field differently,
 // change it HERE only, nothing else needs to change.
-const registerBody = (form: FormState, password: string) => {
-  const phone = apiPhone(form.phone);
-
-  return {
-    fullName: form.fullName.trim(),
-    email: apiEmail(form.email),
-    password,
-    country: form.countryCode,
-    ...(SEND_PHONE && phone ? { phone } : {}),
-  };
-};
+const registerBody = (form: FormState, password: string) => ({
+  fullName: form.fullName.trim(),
+  email: apiEmail(form.email),
+  password,
+  country: form.countryCode,
+  // The backend calls it "phoneNumber" and requires it as a string
+  phoneNumber: apiPhone(form.phone),
+});
 const verifyBody = (email: string, code: string) => ({
   email: apiEmail(email),
   [OTP_FIELD]: code,
