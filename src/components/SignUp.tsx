@@ -223,11 +223,15 @@ const saveSession = (data: Saved) => {
 
 /* ----------------------------------- API ----------------------------------- */
 
-// The backend address comes from VITE_API_URL (.env locally, or the
-// Environment Variables settings on Vercel). Trailing slashes are removed.
-const API_URL = String(import.meta.env.VITE_API_URL ?? "")
-  .trim()
-  .replace(/\/+$/, "");
+// Live site: an EMPTY address on purpose. Requests go to the same address as
+// the site (https://e-kuda.vercel.app/api/...) and vercel.json forwards them to
+// Render. The browser never talks to Render directly, so there is no CORS
+// problem. Local: the address in .env (VITE_API_URL).
+const API_URL = import.meta.env.PROD
+  ? ""
+  : String(import.meta.env.VITE_API_URL ?? "")
+      .trim()
+      .replace(/\/+$/, "");
 
 // The three endpoints used by this page (all POST, all JSON)
 const REGISTER_PATH = "/api/auth/register"; // 1. creates the account, sends the OTP
@@ -334,7 +338,13 @@ const errorText = (err: unknown) =>
 // Sends JSON to the backend. It throws an ApiError (or Error) whose message is
 // safe to show to the person: the backend's own message when there is one.
 const postJson = async (path: string, body: unknown): Promise<unknown> => {
-  if (!API_URL) throw new Error("VITE_API_URL is not set.");
+  // An empty API_URL is correct on the live site (see above). It is only a
+  // mistake locally, where the address has to come from .env.
+  if (!import.meta.env.PROD && !API_URL) {
+    throw new Error(
+      "VITE_API_URL is not set. Add it to your .env file and restart the dev server.",
+    );
+  }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
