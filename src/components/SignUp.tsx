@@ -223,19 +223,11 @@ const saveSession = (data: Saved) => {
 
 /* ----------------------------------- API ----------------------------------- */
 
-// WHERE THE REQUESTS GO
-// On the live site (Vercel) the browser calls its OWN address, for example
-// "/api/auth/register", and vercel.json forwards the call to the Render backend.
-// The browser never talks to Render directly, so the CORS block that made the
-// "register" request fail cannot happen.
-// While developing (npm run dev) the backend is called directly. Set
-// VITE_API_URL in .env to point at another backend. It is ignored on Vercel.
-const BACKEND_URL = "https://kuda-backend-icfy.onrender.com";
-const API_URL = import.meta.env.PROD
-  ? ""
-  : String(import.meta.env.VITE_API_URL || BACKEND_URL)
-      .trim()
-      .replace(/\/+$/, ""); // a slash at the end is removed, so there is never "//"
+// The backend address comes from VITE_API_URL (.env locally, or the
+// Environment Variables settings on Vercel). Trailing slashes are removed.
+const API_URL = String(import.meta.env.VITE_API_URL ?? "")
+  .trim()
+  .replace(/\/+$/, "");
 
 // The three endpoints used by this page (all POST, all JSON)
 const REGISTER_PATH = "/api/auth/register"; // 1. creates the account, sends the OTP
@@ -342,6 +334,8 @@ const errorText = (err: unknown) =>
 // Sends JSON to the backend. It throws an ApiError (or Error) whose message is
 // safe to show to the person: the backend's own message when there is one.
 const postJson = async (path: string, body: unknown): Promise<unknown> => {
+  if (!API_URL) throw new Error("VITE_API_URL is not set.");
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -411,7 +405,7 @@ const COUNTRIES = COUNTRY_CODES.map((code) => ({
 // Shared classes so every field looks the same
 const labelCls = "text-[13px] font-medium text-[#21162D] min-[900px]:leading-4";
 const inputCls =
-  "h-13.5 w-full rounded-xl bg-[#F6F3F8] px-4 text-[14px] font-normal text-[#21162D] outline-none placeholder:font-light placeholder:text-[#21162D]/50 focus:ring-2 focus:ring-[#522A68]/30 min-[900px]:h-12 min-[900px]:px-6";
+  "h-13.5 w-full rounded-xl bg-[#F6F3F8] px-4 text-[16px] [@media(pointer:fine)]:text-[14px] font-normal text-[#21162D] outline-none placeholder:font-light placeholder:text-[#21162D]/50 focus:ring-2 focus:ring-[#522A68]/30 min-[900px]:h-12 min-[900px]:px-6";
 
 /* ------------------------------- Wireframes ------------------------------- */
 
